@@ -256,9 +256,14 @@ class SmartThings:
         out = []
         for did, rec in self._energy.items():
             daily = rec.get("daily", {})
-            monthly: dict[str, float] = {}
+            # monthly_seed: totals typed over from the SmartThings app (its long history has no API);
+            # a month both seeded and recorded keeps the larger figure, so they merge without double-counting
+            monthly = {m: round(float(v), 4) for m, v in (rec.get("monthly_seed") or {}).items()}
+            agg: dict[str, float] = {}
             for day, kwh in daily.items():
-                monthly[day[:7]] = round(monthly.get(day[:7], 0.0) + kwh, 4)
+                agg[day[:7]] = agg.get(day[:7], 0.0) + kwh
+            for m, kwh in agg.items():
+                monthly[m] = round(max(monthly.get(m, 0.0), kwh), 4)
             state = self.appliances[did].state if did in self.appliances else {}
             out.append({"id": did, "name": rec.get("name") or did, "kind": rec.get("kind", "appliance"),
                         "hourly": rec.get("hourly", {}), "daily": daily, "monthly": monthly,
