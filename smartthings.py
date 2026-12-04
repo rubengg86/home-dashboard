@@ -197,6 +197,8 @@ class SmartThings:
         which keeps ~7 days), so the chart isn't empty on a fresh deploy and a restart recovers
         the energy used while the dashboard was down."""
         samples: dict[int, float] = {}  # epoch ms -> lifetime Wh
+        seen: dict[str, int] = {}       # capability.attribute -> count, to see what history actually holds
+        sample_pcr: dict | None = None
         cutoff = (time.time() - 8 * 86400) * 1000
         path = f"/history/devices?deviceId={a.id}&limit=300&oldestFirst=false" \
                + (f"&locationId={a.location}" if a.location else "")
@@ -205,16 +207,30 @@ class SmartThings:
             items = data.get("items") or []
             for ev in items:
                 v, epoch = ev.get("value"), ev.get("epoch")
+                seen[f"{ev.get('capability')}.{ev.get('attribute')}"] = \
+                    seen.get(f"{ev.get('capability')}.{ev.get('attribute')}", 0) + 1
+                if ev.get("attribute") == "powerConsumption" and isinstance(v, str):
+                    try:  # some endpoints stringify structured values
+                        v = json.loads(v)
+                    except ValueError:
+                        pass
                 if (ev.get("attribute") == "powerConsumption" and isinstance(v, dict)
                         and isinstance(v.get("energy"), (int, float)) and isinstance(epoch, (int, float))):
                     samples[int(epoch)] = v["energy"]
+                elif sample_pcr is None and ev.get("capability") == "powerConsumptionReport":
+                    sample_pcr = ev  # whatever shape it has, show one so the parser can be fixed
             nxt = (data.get("_links") or {}).get("next") or {}
             path = nxt.get("href", "").replace(API, "")
             oldest = min((e["epoch"] for e in items if isinstance(e.get("epoch"), (int, float))), default=0)
             if not path or not items or oldest <= cutoff:
                 break
         if len(samples) < 2:
-            return log.info("SmartThings %s: no energy history to backfill (%d events)", a.name, len(samples))
+            top = ", ".join(f"{k} x{n}" for k, n in sorted(seen.items(), key=lambda kv: -kv[1])[:12])
+            if sample_pcr is not None:
+                log.info("SmartThings %s: unparsed powerConsumptionReport history event: %s",
+                         a.name, json.dumps(sample_pcr)[:500])
+            return log.info("SmartThings %s: no energy history to backfill (%d usable of %d events; saw: %s)",
+                            a.name, len(samples), sum(seen.values()), top or "nothing")
         rec = self._energy.setdefault(a.id, {"hourly": {}, "daily": {}})
         rec["name"], rec["kind"] = a.name, a.kind
         found: dict[str, dict[str, float]] = {"hourly": {}, "daily": {}}
