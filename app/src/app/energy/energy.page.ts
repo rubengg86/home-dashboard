@@ -6,7 +6,7 @@ import { LiveService } from '../core/live.service';
 import { EnergyRange } from '../core/models';
 import { ChartSeries, EnergyChartComponent, bucketLabel } from './energy-chart.component';
 
-const SLOTS = ['var(--s1)', 'var(--s2)', 'var(--s3)', 'var(--s4)'];
+const SLOTS = ['var(--s1)', 'var(--s2)', 'var(--s3)', 'var(--s4)', 'var(--s5)', 'var(--s6)'];
 const AVG = { '24h': 'Avg / hour', '7d': 'Avg / day', '30d': 'Avg / day', '12m': 'Avg / month' } as const;
 
 @Component({

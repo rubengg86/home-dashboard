@@ -90,6 +90,7 @@ if _st_auth:
         _st_auth,
         poll_seconds=float(os.getenv("SMARTTHINGS_POLL_SECONDS", "30")),
         device_ids=os.getenv("SMARTTHINGS_DEVICES", "").split(","),
+        energy_file=DATA / ".smartthings_energy.json",
     )
 
 tuya = None
@@ -586,7 +587,8 @@ def _buckets(rng: str) -> list[tuple[str, str]]:
 async def energy():
     """kWh per device for each chart range. null = no data for that bar (before a device's history starts)."""
     series = await manager.energy_history() + (tuya.energy_history() if tuya else []) \
-        + (await ha.energy_history() if ha else [])
+        + (await ha.energy_history() if ha else []) \
+        + (smartthings.energy_history() if smartthings else [])
     field = {"24h": "hourly", "7d": "daily", "30d": "daily", "12m": "monthly"}
     ranges = {}
     for rng, src in field.items():

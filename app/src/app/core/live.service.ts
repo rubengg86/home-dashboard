@@ -58,6 +58,9 @@ export class LiveService {
     for (const r of this.radiators()) {
       if (r.online && r.power_w != null) { w += r.on ? r.power_w : 0; any = true; }
     }
+    for (const a of this.appliances().appliances) {
+      if (a.online && a.power_w != null) { w += a.power_w; any = true; }
+    }
     return any ? w : null;
   });
 

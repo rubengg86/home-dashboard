@@ -3,12 +3,18 @@
 Samsung appliances have no local API, so this polls https://api.smartthings.com.
 Auth is pluggable (see smartthings_auth.py): OAuth with automatic refresh (recommended), or a
 24 h personal access token from .env.
+
+Energy: powerConsumptionReport carries a lifetime Wh counter; each poll banks the growth
+since the previous one into hourly/daily buckets kept on disk, for the electricity chart.
 """
 from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import logging
+import time
+from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 import httpx
@@ -88,6 +94,7 @@ class Appliance:
             "progress": progress if running else None,
             "remote_control": _val(main, "remoteControlStatus", "remoteControlEnabled"),
             "power_w": pcr.get("power") if isinstance(pcr, dict) else None,
+            "energy_wh": pcr.get("energy") if isinstance(pcr, dict) else None,  # lifetime counter
             "updated": dt.datetime.now().isoformat(timespec="seconds"),
         }
         return self.state
@@ -95,7 +102,7 @@ class Appliance:
 
 class SmartThings:
     def __init__(self, auth: OAuth | PatAuth, poll_seconds: float = 30,
-                 device_ids: list[str] | None = None) -> None:
+                 device_ids: list[str] | None = None, energy_file: Path | None = None) -> None:
         self.auth = auth
         self._wake = asyncio.Event()
         self.poll_seconds = poll_seconds
@@ -106,6 +113,10 @@ class SmartThings:
         self.task: asyncio.Task | None = None
         self._on_update: list[Emit] = []
         self._on_event: list[Emit] = []
+        self.energy_file = energy_file
+        # id -> {name, kind, last_wh, last_at, hourly {"YYYY-MM-DDTHH": kWh}, daily {"YYYY-MM-DD": kWh}}
+        self._energy: dict[str, dict] = self._load_energy()
+        self._last_save = 0.0
 
     def on_update(self, fn: Emit) -> None:
         self._on_update.append(fn)
@@ -131,6 +142,68 @@ class SmartThings:
             await asyncio.gather(self.task, return_exceptions=True)
         await self.auth.stop()
         await self.client.aclose()
+        self._save_energy(force=True)
+
+    # -------------------------------------------------------------- energy history
+    def _load_energy(self) -> dict:
+        if not self.energy_file or not self.energy_file.exists():
+            return {}
+        try:
+            return json.loads(self.energy_file.read_text())
+        except Exception as e:  # noqa: BLE001
+            log.error("Could not read %s: %s", self.energy_file, e)
+            return {}
+
+    def _save_energy(self, force: bool = False) -> None:
+        now = time.time()
+        if not self.energy_file or (not force and now - self._last_save < 60):
+            return
+        self._last_save = now
+        keep = (dt.datetime.now() - dt.timedelta(days=14)).strftime("%Y-%m-%dT%H")
+        for rec in self._energy.values():
+            rec["hourly"] = {h: v for h, v in rec["hourly"].items() if h >= keep}
+        tmp = self.energy_file.with_suffix(".tmp")
+        try:
+            tmp.write_text(json.dumps(self._energy, indent=1))
+            tmp.replace(self.energy_file)
+        except OSError as e:
+            log.error("Could not save appliance energy history to %s: %s", self.energy_file, e)
+
+    def _record_energy(self, a: Appliance) -> None:
+        """Bank the growth of the appliance's lifetime Wh counter into hourly/daily buckets."""
+        wh = a.state.get("energy_wh")
+        if not isinstance(wh, (int, float)):
+            return
+        rec = self._energy.setdefault(a.id, {"hourly": {}, "daily": {}})
+        rec["name"], rec["kind"] = a.name, a.kind
+        last, last_at = rec.get("last_wh"), rec.get("last_at", 0)
+        rec["last_wh"], rec["last_at"] = wh, time.time()
+        if last is None or wh == last:
+            return
+        if wh < last:  # the appliance was reset / replaced: start a new baseline
+            log.info("SmartThings %s: energy counter went backwards (%.0f -> %.0f Wh), rebaselining", a.name, last, wh)
+            return self._save_energy()
+        if time.time() - last_at > 2 * 3600:  # stale baseline (dashboard was down): don't dump old use into "now"
+            return self._save_energy()
+        kwh, now = (wh - last) / 1000, dt.datetime.now()
+        for field, key in (("hourly", now.strftime("%Y-%m-%dT%H")), ("daily", now.strftime("%Y-%m-%d"))):
+            rec[field][key] = round(rec[field].get(key, 0.0) + kwh, 4)
+        self._save_energy()
+
+    def energy_history(self) -> list[dict]:
+        """Same shape as DeviceManager.energy_history, for the electricity chart."""
+        out = []
+        for did, rec in self._energy.items():
+            daily = rec.get("daily", {})
+            monthly: dict[str, float] = {}
+            for day, kwh in daily.items():
+                monthly[day[:7]] = round(monthly.get(day[:7], 0.0) + kwh, 4)
+            state = self.appliances[did].state if did in self.appliances else {}
+            out.append({"id": did, "name": rec.get("name") or did, "kind": rec.get("kind", "appliance"),
+                        "hourly": rec.get("hourly", {}), "daily": daily, "monthly": monthly,
+                        "since": min(daily) if daily else None,
+                        "power_w": state.get("power_w") if state.get("online") else None})
+        return out
 
     # -------------------------------------------------------------- http
     async def _get(self, path: str) -> dict:
@@ -185,6 +258,7 @@ class SmartThings:
                         a.state = {**(a.state or {"id": a.id, "name": a.name, "kind": a.kind}),
                                    "online": False, "error": str(e)}
                         continue
+                    self._record_energy(a)
                     await self._detect_events(a, state)
                 self.error = None
                 delay = self.poll_seconds

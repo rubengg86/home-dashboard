@@ -179,7 +179,7 @@ export type EnergyRange = '24h' | '7d' | '30d' | '12m';
 export interface EnergySeries {
   id: string;
   name: string;
-  kind: 'plug' | 'heater' | 'radiator';
+  kind: 'plug' | 'heater' | 'radiator' | 'washer' | 'dryer';
   power_w: number | null;
   since: string | null;
 }

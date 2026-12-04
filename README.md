@@ -22,7 +22,7 @@ Runs on port **8811** with host networking (Linux only), which LAN discovery of 
 rsync -av --exclude .venv --exclude .git --exclude .idea --exclude __pycache__ \
   --exclude '*.json' --exclude .env ./ user@server:~/tapo-dashboard/
 ssh user@server mkdir -p tapo-dashboard/data
-scp .env devices.json tinytuya.json .smartthings_tokens.json .tuya_energy.json .tuya_energy_hourly.json \
+scp .env devices.json tinytuya.json .smartthings_tokens.json .smartthings_energy.json .tuya_energy.json .tuya_energy_hourly.json \
   user@server:~/tapo-dashboard/data/        # plus actions.json / rooms.json if you have them
 
 # on the server
@@ -46,7 +46,7 @@ docker compose logs -f
 - S200B buttons: the hub is polled every `HUB_POLL_SECONDS`. New trigger-log entries show up in the "Button presses" feed and the card flashes.
 - Automations: copy `actions.example.json` to `actions.json` and map button alias → event → action. The supported actions are `toggle`, `on`, `off` (one alias or a list) and `"all_off"`. The file is reloaded on each press, so you don't need to restart. Event names come from the hub (e.g. `singleClick`, `doubleClick`, `rotation`); check the feed to see the exact names.
 - Cameras (yi-hack): set `CAMERAS=Name=IP` in `.env`. The backend fetches the camera's `/cgi-bin/snapshot.sh` and the page refreshes it every `SNAPSHOT_SECONDS`. Click a camera to open **live video** in a modal (HD/SD toggle). The backend starts `ffmpeg` (`brew install ffmpeg`) on demand, turns the camera's RTSP stream into MJPEG (`LIVE_FPS`, `LIVE_MAX_WIDTH`), shares it between viewers and stops it 10 s after the last one closes. Without ffmpeg, the modal falls back to HD snapshots. The RTSP URL is shown on the card for VLC. Use `Name=http://user:pass@IP` if you set a web UI password; the credentials stay on the server.
-- Samsung washer/dryer (SmartThings cloud, they have no local API): set `SMARTTHINGS_TOKEN` in `.env`. Status is polled every 30 s and shows state, phase, minutes left and a progress bar. `started` and `finished` events go to the Activity feed and work in `actions.json`, e.g. `"Washer": {"finished": {"toggle": "Living room bulb"}}`. New personal access tokens expire after 24 h. On a 401 the backend re-reads `.env`, so pasting a fresh token there is enough.
+- Samsung washer/dryer (SmartThings cloud, they have no local API): set `SMARTTHINGS_TOKEN` in `.env`. Status is polled every 30 s and shows state, phase, minutes left and a progress bar. `started` and `finished` events go to the Activity feed and work in `actions.json`, e.g. `"Washer": {"finished": {"toggle": "Living room bulb"}}`. New personal access tokens expire after 24 h. On a 401 the backend re-reads `.env`, so pasting a fresh token there is enough. Each appliance also gets its own series in the energy charts (web and app): the growth of its lifetime Wh counter (`powerConsumptionReport`) is banked into hourly/daily buckets in `.smartthings_energy.json`, and its live W feeds the "using now" widget.
 - Radiators via Home Assistant: live cards per heater (named by their HA area, e.g. *Bedroom*), on/off, target temperature steppers, live power, a combined "Heating" series in the energy charts and a weekly schedule editor. See [Radiators](#radiators-home-assistant--termoweb).
 - **All off** scene and **Rediscover** button. Devices listed in `CONFIRM_OFF` (e.g. a fridge plug) ask for confirmation before switching off and are skipped by All off.
 - Each device is polled on its own task with backoff, so one offline device doesn't slow down the others.

@@ -175,8 +175,8 @@
   #energy { margin-top: 24px; }
   .ecard { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px; box-shadow: var(--shadow);
            /* categorical slots in fixed order (validated light + dark); text never wears these */
-           --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100; }
-  @media (prefers-color-scheme: dark) { .ecard { --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; } }
+           --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100; --s5: #9259d1; --s6: #d1569b; }
+  @media (prefers-color-scheme: dark) { .ecard { --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #9d68dd; --s6: #c45590; } }
   .eseg { display: inline-flex; background: var(--card-2); border-radius: 999px; padding: 3px; gap: 2px; }
   .eseg button { border: 0; background: none; color: var(--muted); font: inherit; font-size: 12.5px; padding: 5px 10px; border-radius: 999px; cursor: pointer; }
   .eseg button.active { background: var(--card); color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .12); }
@@ -974,7 +974,7 @@ function connect() {
     else if (msg.type === "tuya") renderTuya(msg.devices);
     else if (msg.type === "climate") renderClimate(msg);
     else if (msg.type === "away") { away = { plan: msg.plan, active: msg.active }; renderAway(); }
-    if (msg.type === "devices" || msg.type === "tuya" || msg.type === "climate") renderEnergyNow();
+    if (["devices", "tuya", "climate", "appliances"].includes(msg.type)) renderEnergyNow();
   };
   ws.onclose = () => {
     clearInterval(ping);
@@ -1337,7 +1337,7 @@ function renderEnergy() {
   data.series.forEach((s, si) => {
     const sum = rows.reduce((a, r) => a + (r.vals[si] || 0), 0);
     const item = document.createElement("span");
-    const sw = document.createElement("i"); sw.style.background = `var(--s${si % 4 + 1})`;
+    const sw = document.createElement("i"); sw.style.background = `var(--s${si % 6 + 1})`;
     const name = document.createElement("span"); name.textContent = s.name;
     const val = document.createElement("b"); val.textContent = cost && price > 0 ? fmtCost(sum * price) : fmtKWh(sum, fine);
     item.append(sw, name, val); legend.appendChild(item);
@@ -1384,7 +1384,7 @@ function drawEnergyChart(rows) {
       const top = k === segs.length - 1, h = Math.max(0, y0 - y1 - (top ? 0 : 2));
       if (h <= 0) return;
       const rr = top ? Math.min(4, bw / 2, h) : 0, yt = y0 - h;
-      el("path", { class: "seg", fill: `var(--s${s.si % 4 + 1})`,
+      el("path", { class: "seg", fill: `var(--s${s.si % 6 + 1})`,
         d: `M${x},${y0} V${yt + rr} Q${x},${yt} ${x + rr},${yt} H${x + bw - rr} Q${x + bw},${yt} ${x + bw},${yt + rr} V${y0} Z` }, bars);
     });
     if (i % every === (n - 1) % every) {
@@ -1433,7 +1433,7 @@ function drawEnergyChart(rows) {
       val.textContent = kwh == null ? "no data" : price > 0 ? `${fmtKWh(kwh, true)} · ${fmtCost(kwh * price)}` : fmtKWh(kwh, true);
       row.append(key, nm, val); tip.appendChild(row);
     };
-    data.series.forEach((s, si) => line(`var(--s${si % 4 + 1})`, s.name, r.vals[si]));
+    data.series.forEach((s, si) => line(`var(--s${si % 6 + 1})`, s.name, r.vals[si]));
     if (data.series.length > 1) line(null, "Total", r.kwh, "tot");
     const missing = data.series.filter((s, si) => r.vals[si] == null).map((s) => s.name);
     if (missing.length) {
@@ -1472,10 +1472,13 @@ function renderEnergyNow() {
   if (!out || !energy.data) return;
   let w = 0, any = false;
   for (const s of energy.data.series) {
-    const d = s.kind === "heater" ? tuyaDevices.find((t) => t.id === s.id) : findDevice(s.id);
+    const laundry = s.kind === "washer" || s.kind === "dryer";
+    const d = s.kind === "heater" ? tuyaDevices.find((t) => t.id === s.id)
+            : laundry ? appliances.find((a) => a.id === s.id) : findDevice(s.id);
     const p = s.kind === "heater" ? (d && d.online ? (d.on ? d.power_w || 0 : 0) : null)
             : s.kind === "radiator" ? (heaters.some((h) => h.online && h.power_w != null)
                 ? heaters.reduce((a, h) => a + (h.online && h.on ? h.power_w || 0 : 0), 0) : null)
+            : laundry ? (d && d.online ? d.power_w || 0 : null)
             : d?.sensors?.find((x) => x.id === "current_consumption")?.value;
     if (typeof p === "number") { w += p; any = true; }
   }
