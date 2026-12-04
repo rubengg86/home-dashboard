@@ -21,6 +21,8 @@ ion-toggle { --track-background-checked: var(--app-on); }
   background: #0009; color: #fff; display: grid; place-items: center;
   ion-icon { font-size: 18px; } }
 
+.meta.water { margin-top: 8px; }
+
 .acc { width: 100%; background: none; border: 0; padding: 0; text-align: left; font: inherit;
   font-size: 12px; font-weight: 650; text-transform: uppercase; letter-spacing: .08em;
   ion-icon { margin-left: auto; font-size: 16px; } }

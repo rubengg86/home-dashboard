@@ -59,6 +59,7 @@ class Appliance:
         self.kind = "washer" if caps & WASHER_CAPS else "dryer"
         self.state: dict = {}
         self.prev_machine_state: str | None = None
+        self.raw_water: dict | None = None
 
     def update(self, status: dict) -> dict:
         main = (status.get("components") or {}).get("main") or {}
@@ -68,6 +69,11 @@ class Appliance:
 
         machine = _val(main, std, "machineState") or _val(main, ce, "operatingState")  # run | pause | stop | ready
         job = _val(main, ce, "jobState") or _val(main, std, f"{k}JobState")
+        self.raw_water = wcr = _val(main, "samsungce.waterConsumptionReport", "waterConsumption")
+        water = None
+        if isinstance(wcr, dict) and isinstance(wcr.get("cumulativeAmount"), (int, float)):
+            unit = str(wcr.get("unit") or "").lower()  # assume liters unless it says otherwise
+            water = wcr["cumulativeAmount"] / (1000 if unit in ("ml", "cc", "ccm") else 1)
         ends_at = _parse_time(_val(main, std, "completionTime"))
         remaining = _val(main, ce, "remainingTime")  # minutes
         progress = _val(main, ce, "progress")         # percent
@@ -96,6 +102,7 @@ class Appliance:
             "remote_control": _val(main, "remoteControlStatus", "remoteControlEnabled"),
             "power_w": pcr.get("power") if isinstance(pcr, dict) else None,
             "energy_wh": pcr.get("energy") if isinstance(pcr, dict) else None,  # lifetime counter
+            "water_l": water,  # lifetime counter too (washers only)
             "updated": dt.datetime.now().isoformat(timespec="seconds"),
         }
         return self.state
@@ -119,6 +126,7 @@ class SmartThings:
         self._energy: dict[str, dict] = self._load_energy()
         self._last_save = 0.0
         self._backfill_tries: dict[str, int] = {}  # id -> attempts left (0 = done or given up)
+        self._water_logged: set[str] = set()
 
     def on_update(self, fn: Emit) -> None:
         self._on_update.append(fn)
@@ -127,8 +135,19 @@ class SmartThings:
         self._on_event.append(fn)
 
     def snapshot(self) -> dict:
-        return {"error": self.error, "auth": self.auth.status(),
-                "appliances": [a.state for a in self.appliances.values() if a.state]}
+        apps = []
+        for a in self.appliances.values():
+            if not a.state:
+                continue
+            state = dict(a.state)
+            wd = (self._energy.get(a.id) or {}).get("water_daily") or {}
+            if wd:  # water adds up by day, like the energy history
+                today = dt.date.today()
+                state["water_today_l"] = round(wd.get(today.isoformat(), 0.0), 1)
+                state["water_7d_l"] = round(sum(
+                    v for k, v in wd.items() if k >= (today - dt.timedelta(days=6)).isoformat()), 1)
+            apps.append(state)
+        return {"error": self.error, "auth": self.auth.status(), "appliances": apps}
 
     def poke(self) -> None:
         """Poll now (e.g. right after the user connected)."""
@@ -172,25 +191,40 @@ class SmartThings:
             log.error("Could not save appliance energy history to %s: %s", self.energy_file, e)
 
     def _record_energy(self, a: Appliance) -> None:
-        """Bank the growth of the appliance's lifetime Wh counter into hourly/daily buckets."""
-        wh = a.state.get("energy_wh")
-        if not isinstance(wh, (int, float)):
-            return
+        """Bank the growth of the appliance's lifetime counters: energy (Wh -> kWh, hourly and
+        daily buckets) and, on machines that report it, water (L, daily buckets)."""
         rec = self._energy.setdefault(a.id, {"hourly": {}, "daily": {}})
         rec["name"], rec["kind"] = a.name, a.kind
-        last, last_at = rec.get("last_wh"), rec.get("last_at", 0)
-        rec["last_wh"], rec["last_at"] = wh, time.time()
-        if last is None or wh == last:
-            return
-        if wh < last:  # the appliance was reset / replaced: start a new baseline
-            log.info("SmartThings %s: energy counter went backwards (%.0f -> %.0f Wh), rebaselining", a.name, last, wh)
-            return self._save_energy()
-        if time.time() - last_at > 2 * 3600:  # stale baseline (dashboard was down): don't dump old use into "now"
-            return self._save_energy()
-        kwh, now = (wh - last) / 1000, dt.datetime.now()
-        for field, key in (("hourly", now.strftime("%Y-%m-%dT%H")), ("daily", now.strftime("%Y-%m-%d"))):
-            rec[field][key] = round(rec[field].get(key, 0.0) + kwh, 4)
-        self._save_energy()
+        # stale baseline (dashboard was down a while): rebaseline, don't dump old use into "now"
+        stale = time.time() - rec.get("last_at", 0) > 2 * 3600
+        now = dt.datetime.now()
+
+        def bank(counter: str, cur, scale: float, buckets: list[tuple[str, str]]) -> bool:
+            if not isinstance(cur, (int, float)):
+                return False
+            last = rec.get(counter)
+            rec[counter] = cur
+            if last is None or cur == last:
+                return last is None
+            if cur < last:  # the appliance was reset / replaced: start a new baseline
+                log.info("SmartThings %s: %s went backwards (%.0f -> %.0f), rebaselining", a.name, counter, last, cur)
+                return True
+            if stale:
+                return True
+            for field, key in buckets:
+                d = rec.setdefault(field, {})
+                d[key] = round(d.get(key, 0.0) + (cur - last) / scale, 4)
+            return True
+
+        if a.raw_water and a.id not in self._water_logged:  # once, to calibrate units against the app
+            self._water_logged.add(a.id)
+            log.info("SmartThings %s waterConsumptionReport: %s", a.name, json.dumps(a.raw_water)[:300])
+        changed = bank("last_wh", a.state.get("energy_wh"), 1000,
+                       [("hourly", now.strftime("%Y-%m-%dT%H")), ("daily", now.strftime("%Y-%m-%d"))])
+        changed |= bank("last_water", a.state.get("water_l"), 1, [("water_daily", now.strftime("%Y-%m-%d"))])
+        rec["last_at"] = time.time()
+        if changed:
+            self._save_energy()
 
     async def _backfill_energy(self, a: Appliance) -> None:
         """Rebuild recent buckets from the cloud's event history (undocumented /history/devices,
@@ -251,14 +285,28 @@ class SmartThings:
         log.info("SmartThings %s: backfilled %.2f kWh over %d days from %d history events",
                  a.name, sum(found["daily"].values()), len(found["daily"]), len(samples))
 
+    def _monthly_seeds(self) -> dict[str, dict]:
+        """data/smartthings_seed.json, e.g. {"Washer": {"2026-09": 5.0}}: monthly kWh typed over
+        from the SmartThings app, whose long history has no API. Keys are appliance names or ids.
+        The dashboard never writes this file, so it can be edited at any time."""
+        path = self.energy_file.with_name("smartthings_seed.json") if self.energy_file else None
+        if not path or not path.exists():
+            return {}
+        try:
+            return {str(k).lower(): v for k, v in json.loads(path.read_text()).items()}
+        except Exception as e:  # noqa: BLE001
+            log.warning("Ignoring %s: %s", path, e)
+            return {}
+
     def energy_history(self) -> list[dict]:
         """Same shape as DeviceManager.energy_history, for the electricity chart."""
         out = []
+        seeds = self._monthly_seeds()
         for did, rec in self._energy.items():
             daily = rec.get("daily", {})
-            # monthly_seed: totals typed over from the SmartThings app (its long history has no API);
             # a month both seeded and recorded keeps the larger figure, so they merge without double-counting
-            monthly = {m: round(float(v), 4) for m, v in (rec.get("monthly_seed") or {}).items()}
+            seed = seeds.get((rec.get("name") or "").lower()) or seeds.get(did.lower()) or {}
+            monthly = {m: round(float(v), 4) for m, v in seed.items() if isinstance(v, (int, float))}
             agg: dict[str, float] = {}
             for day, kwh in daily.items():
                 agg[day[:7]] = agg.get(day[:7], 0.0) + kwh

@@ -612,6 +612,7 @@ function renderAppliances(msg) {
     const left = minutesLeft(a);
     const chips = [
       a.power_w != null ? `<span class="chip">Power <b>${esc(a.power_w)} W</b></span>` : "",
+      a.water_today_l != null ? `<span class="chip">Water <b>${a.water_today_l} L</b> today · <b>${a.water_7d_l} L</b> 7 d</span>` : "",
       a.remote_control != null ? `<span class="chip">Remote <b>${a.remote_control === "true" || a.remote_control === true ? "on" : "off"}</b></span>` : "",
     ].join("");
     return `

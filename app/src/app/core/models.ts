@@ -83,6 +83,8 @@ export interface Appliance {
   ends_at: string | null;
   progress: number | null;
   power_w: number | null;
+  water_today_l?: number;  // washers that report water consumption
+  water_7d_l?: number;
 }
 
 export interface Appliances {

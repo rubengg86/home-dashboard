@@ -117,6 +117,9 @@
           </span>
         </div>
         @if (a.progress != null) { <div class="bar"><i [style.width.%]="a.progress"></i></div> }
+        @if (a.water_today_l != null) {
+          <div class="meta water">Water {{ a.water_today_l }} L today · {{ a.water_7d_l }} L last 7 days</div>
+        }
       </div>
     }
   }
