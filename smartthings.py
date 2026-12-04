@@ -53,6 +53,7 @@ def _pretty(s: Any) -> str | None:
 class Appliance:
     def __init__(self, device: dict) -> None:
         self.id = device["deviceId"]
+        self.location = device.get("locationId")
         self.name = device.get("label") or device.get("name") or self.id
         caps = {c["id"] for comp in device.get("components", []) for c in comp.get("capabilities", [])}
         self.kind = "washer" if caps & WASHER_CAPS else "dryer"
@@ -117,6 +118,7 @@ class SmartThings:
         # id -> {name, kind, last_wh, last_at, hourly {"YYYY-MM-DDTHH": kWh}, daily {"YYYY-MM-DD": kWh}}
         self._energy: dict[str, dict] = self._load_energy()
         self._last_save = 0.0
+        self._backfill_tries: dict[str, int] = {}  # id -> attempts left (0 = done or given up)
 
     def on_update(self, fn: Emit) -> None:
         self._on_update.append(fn)
@@ -190,6 +192,49 @@ class SmartThings:
             rec[field][key] = round(rec[field].get(key, 0.0) + kwh, 4)
         self._save_energy()
 
+    async def _backfill_energy(self, a: Appliance) -> None:
+        """Rebuild recent buckets from the cloud's event history (undocumented /history/devices,
+        which keeps ~7 days), so the chart isn't empty on a fresh deploy and a restart recovers
+        the energy used while the dashboard was down."""
+        samples: dict[int, float] = {}  # epoch ms -> lifetime Wh
+        cutoff = (time.time() - 8 * 86400) * 1000
+        path = f"/history/devices?deviceId={a.id}&limit=300&oldestFirst=false" \
+               + (f"&locationId={a.location}" if a.location else "")
+        for _ in range(40):  # paging cap: plenty for a week of two appliances
+            data = await self._get(path)
+            items = data.get("items") or []
+            for ev in items:
+                v, epoch = ev.get("value"), ev.get("epoch")
+                if (ev.get("attribute") == "powerConsumption" and isinstance(v, dict)
+                        and isinstance(v.get("energy"), (int, float)) and isinstance(epoch, (int, float))):
+                    samples[int(epoch)] = v["energy"]
+            nxt = (data.get("_links") or {}).get("next") or {}
+            path = nxt.get("href", "").replace(API, "")
+            oldest = min((e["epoch"] for e in items if isinstance(e.get("epoch"), (int, float))), default=0)
+            if not path or not items or oldest <= cutoff:
+                break
+        if len(samples) < 2:
+            return log.info("SmartThings %s: no energy history to backfill (%d events)", a.name, len(samples))
+        rec = self._energy.setdefault(a.id, {"hourly": {}, "daily": {}})
+        rec["name"], rec["kind"] = a.name, a.kind
+        found: dict[str, dict[str, float]] = {"hourly": {}, "daily": {}}
+        pts = sorted(samples.items())
+        for (_, e0), (t1, e1) in zip(pts, pts[1:]):
+            if e1 <= e0:  # no growth, or the counter was reset inside the window
+                continue
+            when = dt.datetime.fromtimestamp(t1 / 1000)
+            for field, key in (("hourly", when.strftime("%Y-%m-%dT%H")), ("daily", when.strftime("%Y-%m-%d"))):
+                found[field][key] = found[field].get(key, 0.0) + (e1 - e0) / 1000
+        # history and live polling read the same counter, so the bigger value is the complete one
+        for field, vals in found.items():
+            for key, kwh in vals.items():
+                rec[field][key] = max(rec[field].get(key, 0.0), round(kwh, 4))
+        if rec.get("last_wh") is None or pts[-1][1] >= rec["last_wh"]:  # live polling continues from here
+            rec["last_wh"], rec["last_at"] = pts[-1][1], pts[-1][0] / 1000
+        self._save_energy(force=True)
+        log.info("SmartThings %s: backfilled %.2f kWh over %d days from %d history events",
+                 a.name, sum(found["daily"].values()), len(found["daily"]), len(samples))
+
     def energy_history(self) -> list[dict]:
         """Same shape as DeviceManager.energy_history, for the electricity chart."""
         out = []
@@ -248,6 +293,17 @@ class SmartThings:
             try:
                 if not self.appliances:
                     await self._discover()
+                for a in list(self.appliances.values()):
+                    left = self._backfill_tries.setdefault(a.id, 3 if self.energy_file else 0)
+                    if left > 0:  # before the first status poll, so live recording takes over seamlessly
+                        try:
+                            await self._backfill_energy(a)
+                            self._backfill_tries[a.id] = 0
+                        except (PermissionError, RuntimeError, NeedsLogin):
+                            raise  # auth / rate limit: back off in the outer loop without burning a try
+                        except Exception as e:  # noqa: BLE001 - the history API is undocumented: fail soft
+                            self._backfill_tries[a.id] = left - 1
+                            log.warning("SmartThings %s: energy history backfill failed: %s", a.name, e)
                 for a in list(self.appliances.values()):
                     try:
                         state = a.update(await self._get(f"/devices/{a.id}/status"))
