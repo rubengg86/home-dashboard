@@ -72,8 +72,9 @@ class Appliance:
         self.raw_water = wcr = _val(main, "samsungce.waterConsumptionReport", "waterConsumption")
         water = None
         if isinstance(wcr, dict) and isinstance(wcr.get("cumulativeAmount"), (int, float)):
-            unit = str(wcr.get("unit") or "").lower()  # assume liters unless it says otherwise
-            water = wcr["cumulativeAmount"] / (1000 if unit in ("ml", "cc", "ccm") else 1)
+            # Samsung counts milliliters (no unit field; the app renders e.g. 241100 as "241,10 L")
+            unit = str(wcr.get("unit") or "").lower()
+            water = wcr["cumulativeAmount"] / (1 if unit in ("l", "liter", "litre") else 1000)
         ends_at = _parse_time(_val(main, std, "completionTime"))
         remaining = _val(main, ce, "remainingTime")  # minutes
         progress = _val(main, ce, "progress")         # percent
@@ -141,7 +142,7 @@ class SmartThings:
                 continue
             state = dict(a.state)
             wd = (self._energy.get(a.id) or {}).get("water_daily") or {}
-            if wd:  # water adds up by day, like the energy history
+            if wd or state.get("water_l") is not None:  # water adds up by day, like the energy history
                 today = dt.date.today()
                 state["water_today_l"] = round(wd.get(today.isoformat(), 0.0), 1)
                 state["water_7d_l"] = round(sum(
